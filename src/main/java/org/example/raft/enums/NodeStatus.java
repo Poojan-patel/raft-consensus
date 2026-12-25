@@ -1,9 +1,9 @@
 package org.example.raft.enums;
 
 public enum NodeStatus {
-    PRIMARY,
+    FOLLOWER,
     CANDIDATE,
-    SECONDARY,
-    DEAD,
-    SPINNING_UP
+    LEADER,
+    /** Thread not running (suspended or crashed). Term, vote and log are kept for when it restarts. */
+    STOPPED
 }
