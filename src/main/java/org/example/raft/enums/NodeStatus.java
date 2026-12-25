@@ -1,9 +1,10 @@
 package org.example.raft.enums;
 
 public enum NodeStatus {
-    PRIMARY,
+    STARTING,
+    FOLLOWER,
     CANDIDATE,
-    SECONDARY,
-    DEAD,
-    SPINNING_UP
+    LEADER,
+    STOPPED,
+    FAILED
 }

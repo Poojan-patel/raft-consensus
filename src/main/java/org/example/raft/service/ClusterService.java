@@ -1,186 +1,555 @@
 package org.example.raft.service;
 
-import lombok.Getter;
-import lombok.extern.slf4j.Slf4j;
-import org.example.raft.enums.Command;
+import jakarta.annotation.PreDestroy;
 import org.example.raft.enums.NodeStatus;
 import org.example.raft.nodes.Node;
+import org.example.raft.protocol.RaftException;
+import org.example.raft.protocol.RaftException.Reason;
+import org.example.raft.protocol.RaftProtocol.ClientCommand;
+import org.example.raft.protocol.RaftProtocol.Membership;
+import org.example.raft.protocol.RaftProtocol.Message;
+import org.example.raft.protocol.RaftProtocol.NodeView;
+import org.example.raft.protocol.RaftProtocol.Receipt;
+import org.example.raft.storage.FileRaftStore;
+import org.example.raft.storage.RaftStore.PersistentState;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
-import java.util.*;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Semaphore;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.stream.IntStream;
 
-@Slf4j
+import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
+import static java.nio.file.StandardOpenOption.CREATE;
+import static java.nio.file.StandardOpenOption.READ;
+import static java.nio.file.StandardOpenOption.WRITE;
+
 @Service
-public class ClusterService {
-    private final Map<String, Node> nodeMap;
-    private final Map<String, Thread> nodeToThread;
+public class ClusterService implements AutoCloseable {
+    private static final int MAX_VOTERS = 32;
+    private static final int MAX_REQUEST_ID_LENGTH = 128;
+    private static final int MAX_PAYLOAD_BYTES = 4_096;
+    private static final Comparator<String> NODE_ORDER = Comparator.comparingLong(Long::parseLong);
+    private static final Set<Path> OPEN_DATA_DIRECTORIES = ConcurrentHashMap.newKeySet();
 
-    private final AtomicReference<Node> primaryNode;
-    @Getter
-    private final AtomicBoolean isClusterUp;
-    private final List<String> cachedLiveNodes;
+    private final Path dataDir;
+    private final int initialVoters;
+    private final long operationTimeoutMillis;
+    private final ConcurrentMap<String, NodeSlot> nodes = new ConcurrentHashMap<>();
 
-    private final Semaphore semaphore = new Semaphore(1);
+    private volatile Membership initialMembership;
+    private volatile boolean started;
+    private boolean closed;
+    private Path lockedPath;
+    private FileChannel lockChannel;
+    private FileLock directoryLock;
 
-    private final long HEALTH_CHECK_PING;
-    private final long DOWN_DETECTOR;
-
-    public ClusterService(){
-        nodeMap = new ConcurrentHashMap<>();
-        nodeToThread = new ConcurrentHashMap<>();
-        cachedLiveNodes = new ArrayList<>();
-        primaryNode = new AtomicReference<>();
-        HEALTH_CHECK_PING = 5*1000;
-        DOWN_DETECTOR = 75*100;
-        isClusterUp = new AtomicBoolean(false);
-    }
-
-    public void start(){
-        isClusterUp.compareAndExchange(false, true);
-    }
-
-    public String getPrimaryNode(){
-        return Optional.ofNullable(primaryNode.get()).map(pn -> (pn == null) ?"NO_PRIMARY" :pn.getId()).get();
-    }
-
-    public String getNode(String nodeId){
-        Node n = Optional.ofNullable(nodeMap.get(nodeId)).orElseThrow(()-> new RuntimeException("NodeId: " + nodeId + " does not exists"));
-        if(n.getNodeStatus() == NodeStatus.DEAD){
-            throw new RuntimeException("NodeId: " + nodeId + " is dead");
+    public ClusterService(@Value("${raft.data-dir:./raft-data}") Path dataDir,
+                          @Value("${raft.initial-voters:3}") int initialVoters,
+                          @Value("${raft.operation-timeout-ms:3000}") long operationTimeoutMillis) {
+        if (initialVoters < 1 || initialVoters > MAX_VOTERS || operationTimeoutMillis < 1) {
+            throw new IllegalArgumentException("Invalid initial voter count or operation timeout");
         }
-        return n.getId();
+        this.dataDir = dataDir.toAbsolutePath().normalize();
+        this.initialVoters = initialVoters;
+        this.operationTimeoutMillis = operationTimeoutMillis;
     }
 
-    public List<String> getAllLiveNodes(){
-        if(!cachedLiveNodes.isEmpty()){
-            log.info("Cache hit");
-            return cachedLiveNodes;
+    public synchronized void start() {
+        if (closed) {
+            throw new RaftException(Reason.UNAVAILABLE, "Cluster is closed");
         }
-        log.info("Cache miss");
-        synchronized (cachedLiveNodes){
-            // quickly
-            cachedLiveNodes.addAll(nodeMap.values().stream().filter(nd -> nd.getNodeStatus() != NodeStatus.DEAD).map(Node::getId).toList());
+        if (started) {
+            return;
         }
-
-        return cachedLiveNodes;
-    }
-
-    public String addNode(){
-        String curPrimary = Optional.ofNullable(primaryNode.get()).map(Node::getId).orElse("");
-        Node newNode = new Node(curPrimary, System.currentTimeMillis(), HEALTH_CHECK_PING, DOWN_DETECTOR);
-        synchronized (cachedLiveNodes) {
-            cachedLiveNodes.clear();
-            nodeMap.put(newNode.getId(), newNode);
-        }
-        Thread nodeThread = new Thread(() -> {
+        try {
+            createDirectory(dataDir);
+            lockDirectory();
+            bootstrap();
+            forceDirectory(dataDir);
+            initialMembership = loadInitialMembership();
+            try (var directories = Files.list(nodeDirectory())) {
+                for (Path directory : directories.filter(Files::isDirectory).toList()) {
+                    String id = directory.getFileName().toString();
+                    if (id.matches("[1-9][0-9]*")) {
+                        Long.parseLong(id);
+                        loadNode(id, directory);
+                    }
+                }
+            }
+            Membership recovered = committedMembership();
+            if (!nodes.keySet().containsAll(initialMembership.voters())
+                    || !nodes.keySet().containsAll(recovered.voters())) {
+                throw new IOException("A voter is missing its storage directory");
+            }
+            started = true;
+            for (NodeSlot slot : nodes.values()) {
+                if (!slot.suspended && (recovered.voters().contains(slot.id) || slot.joining)) {
+                    startWorker(slot);
+                }
+            }
+        } catch (IOException | RuntimeException failure) {
+            started = false;
             try {
-                infiniteRun(newNode);
-            } catch (InterruptedException e) {
-                log.info("THREAD has been stopped for node : {}", newNode.getId());
+                stopWorkers();
+            } catch (RuntimeException cleanupFailure) {
+                failure.addSuppressed(cleanupFailure);
+            } finally {
+                nodes.clear();
+                try {
+                    unlockDirectory();
+                } catch (RuntimeException cleanupFailure) {
+                    failure.addSuppressed(cleanupFailure);
+                }
             }
-        });
-        nodeToThread.put(newNode.getId(), nodeThread);
-        nodeThread.start();
-        return newNode.getId();
+            if (failure instanceof RaftException raftException) {
+                throw raftException;
+            }
+            throw new RaftException(Reason.UNAVAILABLE, "Could not start cluster: " + failure.getMessage(), failure);
+        }
     }
 
-    public void infiniteRun(Node node) throws InterruptedException {
-        List<String> liveNodes = getAllLiveNodes();
-        if(liveNodes.size() == 1){
-            primaryNode.setPlain(node);
-            node.setNodeStatus(NodeStatus.PRIMARY);
-            node.setLastRenewal(System.currentTimeMillis());
-        } else {
-            node.setNodeStatus(NodeStatus.SECONDARY);
-        }
-
-        log.info("Hamster wheel started for: {}", node.getId());
-
-        while (true) {
-            long curTime = System.currentTimeMillis();
-            if(primaryNode.getAcquire() == node) {
-                if(node.getLastRenewal() + HEALTH_CHECK_PING > curTime){
-                    log.info("No health check pings from: {}", node.getId());
-                    Thread.sleep(1000);
-                    continue;
-                }
-                int totalCnt = 1;
-                int accepted = 1;
-                int noResponse = 0;
-                for(Node rem : nodeMap.values()){
-                    if(rem == node || rem.getNodeStatus() == NodeStatus.DEAD){
-                        continue;
-                    }
-
-                    String ans = rem.inboundRequest(node.getId(), Command.PING);
-                    log.info("Inbound ping sent from : {} to : {} => {}", node.getId(), rem.getId(), ans);
-                    totalCnt++;
-
-                    switch (ans) {
-                        case "UNAVAILABLE" -> noResponse++;
-                        case "DONE" -> accepted++;
-                    }
-                }
-                if(totalCnt - noResponse - accepted > accepted * 0.5){
-                    log.info("Primary is no more : {}", node.getId());
-                    node.setNodeStatus(NodeStatus.CANDIDATE);
-                    primaryNode.set(null);
-
-                }
-                node.setLastRenewal(curTime);
-            } else if (node.getNodeStatus() == NodeStatus.SECONDARY) {
-                if (primaryNode.getAcquire() == null) {
-                    log.info("No primary detected, Node : {} is going to candidate mode", node.getId());
-                    node.setNodeStatus(NodeStatus.CANDIDATE);
-                    node.setLastRenewal(curTime);
-                }
-            } else {
-                int totalCnt = 1;
-                int accepted = 1;
-                int noResponse = 0;
-                for(Node rem : nodeMap.values()){
-                    if(rem == node || rem.getNodeStatus() == NodeStatus.DEAD){
-                        continue;
-                    }
-                    semaphore.acquire();
-                    node.getSemaphore().acquire();
-                    String ans = rem.inboundRequest(node.getId(), Command.ELECT);
-                    node.getSemaphore().release();
-                    semaphore.release();
-                    log.info("Inbound ELECT sent from : {} to : {} => {}", node.getId(), rem.getId(), ans);
-                    totalCnt++;
-                    switch (ans) {
-                        case "UNAVAILABLE" -> noResponse++;
-                        case "DONE" -> accepted++;
-                    }
-                }
-                if(totalCnt - noResponse - accepted > accepted * 0.5){
-                    log.info("Node : {} is not accepted as primary", node.getId());
-                    node.setNodeStatus(NodeStatus.SECONDARY);
-
-                } else {
-                    node.setNodeStatus(NodeStatus.PRIMARY);
-                    log.info("Node : {} is ACCEPTED as primary", node.getId());
-                    node.setCurrentPrimary(node.getId());
-                    primaryNode.setRelease(node);
-                }
-                node.setLastRenewal(curTime);
-            }
-        }
-
+    public boolean isClusterUp() {
+        return leaderWithQuorum().isPresent();
     }
 
-    public void suspendNode(String id) {
-        Node n = nodeMap.get(id);
-        if(primaryNode.getAcquire() == n){
-            primaryNode.set(null);
+    public String getPrimaryNode() {
+        return requireLeader().view().id();
+    }
+
+    public NodeView getNode(String id) {
+        return requireNode(id).view();
+    }
+
+    public List<String> getAllLiveNodes() {
+        if (!started) {
+            return List.of();
         }
-        n.inboundRequest("", Command.REMOVE);
-        nodeToThread.get(n.getId()).interrupt();
-        log.info("Thread stopped");
+        Set<String> voters = committedMembership().voters();
+        return voters.stream().filter(this::isLive).sorted(NODE_ORDER).toList();
+    }
+
+    public synchronized String addNode() {
+        requireStarted();
+        Optional<NodeSlot> pending = nodes.values().stream().filter(slot -> slot.joining).findFirst();
+        if (pending.isPresent() && isCommittedVoter(pending.get().id)) {
+            finishJoin(pending.get());
+            return pending.get().id;
+        }
+
+        Node leader = requireLeader();
+        Membership membership = leader.view().membership();
+        if (pending.isEmpty() && membership.joint()) {
+            throw new RaftException(Reason.CONFLICT, "A membership change is in progress");
+        }
+        if (pending.isEmpty() && membership.voters().size() >= MAX_VOTERS) {
+            throw new RaftException(Reason.CONFLICT, "Cluster has reached its voter limit of " + MAX_VOTERS);
+        }
+
+        NodeSlot slot = pending.orElseGet(this::registerJoiner);
+        if (slot.suspended) {
+            throw new RaftException(Reason.CONFLICT, "Activate joining node " + slot.id + " before retrying");
+        }
+        if (!isLive(slot.id)) {
+            startWorker(slot);
+        }
+        Set<String> proposed = new HashSet<>(membership.joint() ? membership.newVoters() : membership.voters());
+        if (membership.joint() && !proposed.contains(slot.id)) {
+            throw new RaftException(Reason.CONFLICT, "A different membership change is in progress");
+        }
+        proposed.add(slot.id);
+        await(leader.reconfigure(Set.copyOf(proposed)), "Adding node " + slot.id);
+        finishJoin(slot);
+        return slot.id;
+    }
+
+    public synchronized void suspendNode(String id) {
+        requireStarted();
+        NodeSlot slot = requireNode(id);
+        setSuspended(slot, true);
+        stopWorker(slot);
+    }
+
+    public synchronized void activateNode(String id) {
+        requireStarted();
+        NodeSlot slot = requireNode(id);
+        if (!committedMembership().voters().contains(id) && !slot.joining) {
+            throw new RaftException(Reason.CONFLICT, "Node " + id + " has been removed");
+        }
+        if (!isLive(id)) {
+            setSuspended(slot, false);
+            startWorker(slot);
+        }
+    }
+
+    public synchronized void removeNode(String id) {
+        requireStarted();
+        NodeSlot slot = requireNode(id);
+        Membership committed = committedMembership();
+        if (slot.joining) {
+            if (!isCommittedVoter(id)) {
+                throw new RaftException(Reason.CONFLICT, "Node " + id + " is still joining the cluster");
+            }
+            finishJoin(slot);
+        }
+        if (committed.voters().contains(id)) {
+            Node leader = requireLeader();
+            Membership membership = leader.view().membership();
+            if (membership.joint() && (!membership.oldVoters().contains(id) || membership.newVoters().contains(id))) {
+                throw new RaftException(Reason.CONFLICT, "A different membership change is in progress");
+            }
+            Set<String> proposed = new HashSet<>(membership.joint() ? membership.newVoters() : membership.voters());
+            proposed.remove(id);
+            if (proposed.isEmpty()) {
+                throw new RaftException(Reason.INVALID_REQUEST, "The cluster must keep at least one voter");
+            }
+            await(leader.reconfigure(Set.copyOf(proposed)), "Removing node " + id);
+        }
+        setSuspended(slot, true);
+        stopWorker(slot);
+    }
+
+    public Receipt submit(ClientCommand command) {
+        if (command == null || command.requestId() == null || command.requestId().isBlank()
+                || command.requestId().length() > MAX_REQUEST_ID_LENGTH
+                || command.payload() == null || command.payload().isBlank()
+                || command.payload().getBytes(StandardCharsets.UTF_8).length > MAX_PAYLOAD_BYTES) {
+            throw new RaftException(Reason.INVALID_REQUEST, "Supply a request ID and a payload of up to 4096 UTF-8 bytes");
+        }
+        return await(requireLeader().submit(command), "Command " + command.requestId());
+    }
+
+    @Override
+    @PreDestroy
+    public synchronized void close() {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        started = false;
+        try {
+            stopWorkers();
+        } finally {
+            unlockDirectory();
+        }
+    }
+
+    private void lockDirectory() throws IOException {
+        Path canonical = dataDir.toRealPath();
+        if (!OPEN_DATA_DIRECTORIES.add(canonical)) {
+            throw new RaftException(Reason.CONFLICT, "Cluster data directory is in use");
+        }
+        lockedPath = canonical;
+        lockChannel = FileChannel.open(dataDir.resolve("cluster.lock"), CREATE, WRITE);
+        try {
+            directoryLock = lockChannel.tryLock();
+        } catch (OverlappingFileLockException failure) {
+            throw new RaftException(Reason.CONFLICT, "Cluster data directory is in use", failure);
+        }
+        if (directoryLock == null) {
+            throw new RaftException(Reason.CONFLICT, "Cluster data directory is in use");
+        }
+    }
+
+    private void unlockDirectory() {
+        try {
+            if (lockChannel != null) {
+                lockChannel.close();
+            }
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Could not close cluster data directory lock", failure);
+        } finally {
+            directoryLock = null;
+            lockChannel = null;
+            if (lockedPath != null) {
+                OPEN_DATA_DIRECTORIES.remove(lockedPath);
+                lockedPath = null;
+            }
+        }
+    }
+
+    private void bootstrap() throws IOException {
+        if (Files.exists(stateDirectory())) {
+            return;
+        }
+        List<String> ids = IntStream.rangeClosed(1, initialVoters).mapToObj(Integer::toString).toList();
+        Path staging = Files.createTempDirectory(dataDir, ".bootstrap-");
+        try {
+            Path manifest = staging.resolve("initial-voters");
+            Files.write(manifest, ids);
+            try (FileChannel channel = FileChannel.open(manifest, WRITE)) {
+                channel.force(true);
+            }
+            for (String id : ids) {
+                new FileRaftStore(staging.resolve("nodes").resolve(id)).save(PersistentState.empty());
+            }
+            forceDirectory(staging);
+            Files.move(staging, stateDirectory(), ATOMIC_MOVE);
+        } finally {
+            removeStagingDirectory(staging);
+        }
+    }
+
+    private Membership loadInitialMembership() throws IOException {
+        List<String> ids = Files.readAllLines(stateDirectory().resolve("initial-voters"));
+        Set<String> voters = Set.copyOf(ids);
+        if (ids.isEmpty() || ids.size() > MAX_VOTERS || voters.size() != ids.size()
+                || ids.stream().anyMatch(id -> !id.matches("[1-9][0-9]*"))) {
+            throw new IOException("Invalid initial voter manifest");
+        }
+        return Membership.stable(voters);
+    }
+
+    private Path stateDirectory() {
+        return dataDir.resolve("cluster");
+    }
+
+    private Path nodeDirectory() {
+        return stateDirectory().resolve("nodes");
+    }
+
+    private void loadNode(String id, Path directory) {
+        NodeSlot slot = new NodeSlot(id, directory);
+        slot.stoppedView = stoppedView(newWorker(slot).view());
+        nodes.put(id, slot);
+    }
+
+    private NodeSlot registerJoiner() {
+        long lastId = nodes.keySet().stream().mapToLong(Long::parseLong).max().orElseThrow();
+        long nextId = Math.incrementExact(lastId);
+        String id = Long.toString(nextId);
+        Path directory = nodeDirectory().resolve(id);
+        try {
+            if (Files.notExists(directory)) {
+                Path staging = Files.createTempDirectory(nodeDirectory(), ".joining-");
+                try {
+                    new FileRaftStore(staging).save(PersistentState.empty());
+                    Files.createFile(staging.resolve("joining"));
+                    forceDirectory(staging);
+                    Files.move(staging, directory, ATOMIC_MOVE);
+                } finally {
+                    removeStagingDirectory(staging);
+                }
+            }
+            forceDirectory(nodeDirectory());
+            loadNode(id, directory);
+        } catch (IOException | IllegalStateException failure) {
+            throw new RaftException(Reason.UNAVAILABLE, "Could not register a joining node", failure);
+        }
+        return requireNode(id);
+    }
+
+    private void finishJoin(NodeSlot slot) {
+        try {
+            Files.deleteIfExists(slot.directory.resolve("joining"));
+            forceDirectory(slot.directory);
+            slot.joining = false;
+        } catch (IOException failure) {
+            throw new RaftException(Reason.UNAVAILABLE, "Node joined but its registration could not be finalized", failure);
+        }
+    }
+
+    private void setSuspended(NodeSlot slot, boolean suspended) {
+        Path marker = slot.directory.resolve("suspended");
+        try {
+            if (suspended && Files.notExists(marker)) {
+                Files.createFile(marker);
+            } else if (!suspended) {
+                Files.deleteIfExists(marker);
+            }
+            forceDirectory(slot.directory);
+            slot.suspended = suspended;
+        } catch (IOException failure) {
+            throw new RaftException(Reason.UNAVAILABLE, "Could not update node " + slot.id + " lifecycle", failure);
+        }
+    }
+
+    private Node newWorker(NodeSlot slot) {
+        return new Node(slot.id, initialMembership, slot.store,
+                (recipient, message) -> send(slot.id, recipient, message));
+    }
+
+    private void startWorker(NodeSlot slot) {
+        stopWorker(slot);
+        try {
+            Node node = newWorker(slot);
+            slot.worker = node;
+            node.start();
+        } catch (RuntimeException failure) {
+            stopWorker(slot);
+            throw new RaftException(Reason.UNAVAILABLE, "Could not start node " + slot.id, failure);
+        }
+    }
+
+    private static void stopWorker(NodeSlot slot) {
+        Node node = slot.worker;
+        if (node != null) {
+            node.close();
+            slot.stoppedView = stoppedView(node.view());
+            slot.worker = null;
+        }
+    }
+
+    private void stopWorkers() {
+        for (NodeSlot slot : nodes.values()) {
+            stopWorker(slot);
+        }
+    }
+
+    private void send(String sender, String recipient, Message message) {
+        NodeSlot slot = nodes.get(recipient);
+        Node destination = slot == null ? null : slot.worker;
+        if (started && destination != null && !slot.suspended) {
+            destination.receive(sender, message);
+        }
+    }
+
+    private boolean isLive(String id) {
+        NodeSlot slot = nodes.get(id);
+        Node worker = slot == null ? null : slot.worker;
+        if (worker == null || slot.suspended) {
+            return false;
+        }
+        return switch (worker.view().status()) {
+            case FOLLOWER, CANDIDATE, LEADER -> true;
+            case STARTING, STOPPED, FAILED -> false;
+        };
+    }
+
+    private Optional<Node> leaderWithQuorum() {
+        if (!started) {
+            return Optional.empty();
+        }
+        return nodes.values().stream()
+                .filter(slot -> !slot.suspended)
+                .map(slot -> slot.worker)
+                .filter(node -> node != null && node.view().status() == NodeStatus.LEADER)
+                .filter(node -> node.view().membership().hasQuorum(this::isLive))
+                .max(Comparator.comparingLong(node -> node.view().term()));
+    }
+
+    private Membership committedMembership() {
+        return nodes.values().stream()
+                .map(NodeSlot::view)
+                .max(Comparator.comparingLong(NodeView::commitIndex))
+                .map(NodeView::committedMembership)
+                .orElse(initialMembership);
+    }
+
+    private boolean isCommittedVoter(String id) {
+        Membership membership = committedMembership();
+        return !membership.joint() && membership.voters().contains(id);
+    }
+
+    private Node requireLeader() {
+        requireStarted();
+        return leaderWithQuorum().orElseThrow(
+                () -> new RaftException(Reason.UNAVAILABLE, "No leader with a live voter quorum"));
+    }
+
+    private NodeSlot requireNode(String id) {
+        NodeSlot slot = nodes.get(id);
+        if (slot == null) {
+            throw new RaftException(Reason.NOT_FOUND, "Unknown node " + id);
+        }
+        return slot;
+    }
+
+    private void requireStarted() {
+        if (!started) {
+            throw new RaftException(Reason.UNAVAILABLE, "Start the cluster first");
+        }
+    }
+
+    private <T> T await(CompletableFuture<T> result, String action) {
+        try {
+            return result.get(operationTimeoutMillis, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException failure) {
+            result.cancel(false);
+            throw new RaftException(Reason.UNAVAILABLE, action + " timed out; it may still commit", failure);
+        } catch (InterruptedException failure) {
+            result.cancel(false);
+            Thread.currentThread().interrupt();
+            throw new RaftException(Reason.UNAVAILABLE, action + " was interrupted", failure);
+        } catch (ExecutionException failure) {
+            if (failure.getCause() instanceof RaftException raftException) {
+                throw raftException;
+            }
+            throw new RaftException(Reason.UNAVAILABLE, action + " failed", failure.getCause());
+        }
+    }
+
+    private static NodeView stoppedView(NodeView view) {
+        return new NodeView(view.id(), NodeStatus.STOPPED, view.term(), null, view.commitIndex(),
+                view.membership(), view.committedMembership());
+    }
+
+    private static void createDirectory(Path directory) throws IOException {
+        if (Files.isDirectory(directory)) {
+            return;
+        }
+        Path parent = directory.getParent();
+        if (parent == null) {
+            throw new IOException("Data directory root does not exist: " + directory);
+        }
+        createDirectory(parent);
+        Files.createDirectories(directory);
+        forceDirectory(parent);
+    }
+
+    private static void forceDirectory(Path directory) throws IOException {
+        try (FileChannel channel = FileChannel.open(directory, READ)) {
+            channel.force(true);
+        }
+    }
+
+    private static void removeStagingDirectory(Path staging) throws IOException {
+        if (Files.exists(staging)) {
+            try (var paths = Files.walk(staging)) {
+                for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) {
+                    Files.deleteIfExists(path);
+                }
+            }
+        }
+    }
+
+    private static final class NodeSlot {
+        final String id;
+        final Path directory;
+        final FileRaftStore store;
+        volatile boolean suspended;
+        volatile boolean joining;
+        volatile NodeView stoppedView;
+        volatile Node worker;
+
+        NodeSlot(String id, Path directory) {
+            this.id = id;
+            this.directory = directory;
+            store = new FileRaftStore(directory, true);
+            suspended = Files.exists(directory.resolve("suspended"));
+            joining = Files.exists(directory.resolve("joining"));
+        }
+
+        NodeView view() {
+            Node node = worker;
+            return node == null ? stoppedView : node.view();
+        }
     }
 }
