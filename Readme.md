@@ -10,7 +10,7 @@ Since this is a human + agent coded repo, I have removed most of the documentati
 
 Feel free to open new PR with your ideas
 
-[Demo](https://drive.google.com/file/d/1hrAJg5badc10vKzHHTYVpPo30kdasO2e/view?usp=sharing)
+Demo: https://youtu.be/Mc9ZtralZHQ
 
 ## Run locally
 
