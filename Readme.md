@@ -1,6 +1,16 @@
 # Raft Cluster
 
+A visual guide on how Raft consensus works in the distributed system. This is the best place to learn what will happen in case of new nodes are getting added, older getting suspended, no quorum and many more cases.
+
+The simple UI accessible by following below steps gives you everything you need to learn, if you dont want to go into codebase.
+
 A local Raft cluster built with Java and Spring Boot. Each voter runs on its own thread and receives peer messages through a bounded mailbox. The leader replicates commands to a majority, and each node applies committed entries in log order.
+
+Since this is a human + agent coded repo, I have removed most of the documentation. You should definitely use your preferred agent like claude, codex or copilot, to understand nuances of what each component own, why some decisions have been made, etc.
+
+Feel free to open new PR with your ideas
+
+[Demo](https://drive.google.com/file/d/1hrAJg5badc10vKzHHTYVpPo30kdasO2e/view?usp=sharing)
 
 ## Run locally
 
