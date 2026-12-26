@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>Raft Cluster</title>
+    <link rel="stylesheet" href="dashboard.css">
+    <script src="dashboard.js" defer></script>
+</head>
+<body>
+    <header class="page-header shell">
+        <div class="brand">
+            <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+            <h1>Raft Cluster</h1>
+        </div>
+        <div class="toolbar">
+            <span class="connection" id="connection" data-state="pending" role="status">Connecting</span>
+            <button id="start-cluster" class="control" type="button" disabled>Start cluster</button>
+            <button id="add-node" class="control primary" type="button" disabled><span aria-hidden="true">+</span> <span id="add-label">Add node</span></button>
+        </div>
+    </header>
+
+    <main class="shell">
+        <p class="feedback" id="feedback" role="status" hidden></p>
+
+        <section class="metrics" aria-label="Cluster summary">
+            <div class="metric"><span>Health</span><strong id="health" data-state="pending">Connecting</strong></div>
+            <div class="metric"><span>Leader</span><strong id="leader">—</strong></div>
+            <div class="metric"><span>Term</span><strong id="term">—</strong></div>
+            <div class="metric"><span>Commit index</span><strong id="commit">—</strong></div>
+        </section>
+
+        <div class="dashboard-grid">
+            <section class="panel ring-panel" aria-labelledby="ring-title">
+                <header class="panel-header">
+                    <h2 id="ring-title">Cluster ring</h2>
+                    <button id="pause-mail" class="control compact" type="button" aria-pressed="false">Pause mail</button>
+                </header>
+                <div class="stage" id="ring-stage">
+                    <canvas id="mail-canvas" aria-hidden="true"></canvas>
+                    <div class="ring-center" id="ring-center">
+                        <span class="quorum-label" id="quorum-label">Local quorum</span>
+                        <strong class="quorum-value" id="quorum-value">—</strong>
+                        <span id="quorum-detail">Waiting for cluster</span>
+                    </div>
+                    <div id="ring-nodes" class="ring-nodes" aria-label="Cluster nodes"></div>
+                </div>
+                <footer class="legend" aria-label="Message colors">
+                    <span data-kind="heartbeat"><i></i> Heartbeat</span>
+                    <span data-kind="vote"><i></i> Vote</span>
+                    <span data-kind="append"><i></i> Replication</span>
+                    <span data-kind="dropped"><i></i> Dropped</span>
+                </footer>
+            </section>
+
+            <aside class="side-panel" aria-label="Node and traffic details">
+                <section class="panel inspector" aria-labelledby="inspector-title">
+                    <header class="panel-header">
+                        <h2 id="inspector-title">Node details</h2>
+                        <button id="clear-focus" class="control compact" type="button" hidden>Clear focus</button>
+                    </header>
+                    <p id="inspector-empty" class="muted panel-message">Select a node to inspect its role and commit lag.</p>
+                    <div id="inspector-details" class="details" hidden>
+                        <div class="node-heading">
+                            <strong id="detail-id"></strong>
+                            <span id="detail-role" class="role"></span>
+                        </div>
+                        <dl>
+                            <div><dt>Term</dt><dd id="detail-term"></dd></div>
+                            <div><dt>Commit index</dt><dd id="detail-commit"></dd></div>
+                            <div><dt>Behind latest commit</dt><dd id="detail-lag"></dd></div>
+                        </dl>
+                        <button id="node-action" class="control compact" type="button"></button>
+                    </div>
+                </section>
+
+                <section class="panel traffic" aria-labelledby="traffic-title">
+                    <header class="panel-header">
+                        <h2 id="traffic-title">Recent mail</h2>
+                        <span id="traffic-count" class="mono muted" title="Peer messages observed by the server">—</span>
+                    </header>
+                    <p id="traffic-empty" class="muted panel-message">Peer messages will appear here.</p>
+                    <ol id="traffic-list" class="traffic-list"></ol>
+                    <p id="traffic-gap" class="muted panel-message" hidden></p>
+                </section>
+            </aside>
+        </div>
+    </main>
+</body>
+</html>

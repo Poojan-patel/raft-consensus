@@ -10,6 +10,11 @@ import org.example.raft.protocol.RaftProtocol.Membership;
 import org.example.raft.protocol.RaftProtocol.Message;
 import org.example.raft.protocol.RaftProtocol.NodeView;
 import org.example.raft.protocol.RaftProtocol.Receipt;
+import org.example.raft.service.ClusterTelemetry.Health;
+import org.example.raft.service.ClusterTelemetry.NodeHealth;
+import org.example.raft.service.ClusterTelemetry.Quorum;
+import org.example.raft.service.ClusterTelemetry.Snapshot;
+import org.example.raft.service.ClusterTelemetry.Traffic;
 import org.example.raft.storage.FileRaftStore;
 import org.example.raft.storage.RaftStore.PersistentState;
 import org.springframework.beans.factory.annotation.Value;
@@ -35,6 +40,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
 import static java.nio.file.StandardOpenOption.CREATE;
@@ -53,6 +59,7 @@ public class ClusterService implements AutoCloseable {
     private final int initialVoters;
     private final long operationTimeoutMillis;
     private final ConcurrentMap<String, NodeSlot> nodes = new ConcurrentHashMap<>();
+    private final ClusterTelemetry telemetry = new ClusterTelemetry();
 
     private volatile Membership initialMembership;
     private volatile boolean started;
@@ -144,6 +151,46 @@ public class ClusterService implements AutoCloseable {
         }
         Set<String> voters = committedMembership().voters();
         return voters.stream().filter(this::isLive).sorted(NODE_ORDER).toList();
+    }
+
+    public Snapshot getTelemetry(String epoch, long after) {
+        if (after < 0) {
+            throw new RaftException(Reason.INVALID_REQUEST, "Traffic cursor cannot be negative");
+        }
+        return new Snapshot(getHealth(), readTraffic(epoch, after));
+    }
+
+    Traffic readTraffic(String epoch, long after) {
+        return telemetry.read(epoch, after);
+    }
+
+    void awaitTraffic(String epoch, long after, long waitMillis) throws InterruptedException {
+        telemetry.awaitTraffic(epoch, after, waitMillis);
+    }
+
+    Health getHealth() {
+        if (!started) {
+            return new Health(false, null, new Quorum(0, 0, 0), null, List.of());
+        }
+
+        Membership committed = committedMembership();
+        Set<String> committedVoters = committed.voters();
+        Optional<NodeView> leader = leaderWithQuorum().map(Node::view);
+        Membership voting = leader.or(() -> leaderWorkers().map(Node::view)
+                        .max(Comparator.comparingLong(NodeView::term)))
+                .map(NodeView::membership)
+                .orElse(committed);
+        List<NodeHealth> health = nodes.values().stream()
+                .filter(slot -> committedVoters.contains(slot.id) || slot.joining)
+                .sorted(Comparator.comparing(slot -> slot.id, NODE_ORDER))
+                .map(slot -> {
+                    NodeView view = slot.view();
+                    return new NodeHealth(view.id(), view.status(), view.term(), view.commitIndex(),
+                            !slot.suspended && isOnline(view.status()), slot.joining && !committedVoters.contains(slot.id));
+                })
+                .toList();
+        return new Health(true, leader.map(NodeView::id).orElse(null), quorum(voting.oldVoters()),
+                voting.joint() ? quorum(voting.newVoters()) : null, health);
     }
 
     public synchronized String addNode() {
@@ -416,9 +463,13 @@ public class ClusterService implements AutoCloseable {
     private void send(String sender, String recipient, Message message) {
         NodeSlot slot = nodes.get(recipient);
         Node destination = slot == null ? null : slot.worker;
-        if (started && destination != null && !slot.suspended) {
-            destination.receive(sender, message);
-        }
+        boolean delivered = started && destination != null && !slot.suspended && destination.receive(sender, message);
+        telemetry.record(sender, recipient, message, delivered);
+    }
+
+    private Quorum quorum(Set<String> voters) {
+        int online = (int) voters.stream().filter(this::isLive).count();
+        return new Quorum(online, voters.size(), voters.size() / 2 + 1);
     }
 
     private boolean isLive(String id) {
@@ -427,22 +478,30 @@ public class ClusterService implements AutoCloseable {
         if (worker == null || slot.suspended) {
             return false;
         }
-        return switch (worker.view().status()) {
+        return isOnline(worker.view().status());
+    }
+
+    private static boolean isOnline(NodeStatus status) {
+        return switch (status) {
             case FOLLOWER, CANDIDATE, LEADER -> true;
             case STARTING, STOPPED, FAILED -> false;
         };
     }
 
     private Optional<Node> leaderWithQuorum() {
+        return leaderWorkers()
+                .filter(node -> node.view().membership().hasQuorum(this::isLive))
+                .max(Comparator.comparingLong(node -> node.view().term()));
+    }
+
+    private Stream<Node> leaderWorkers() {
         if (!started) {
-            return Optional.empty();
+            return Stream.empty();
         }
         return nodes.values().stream()
                 .filter(slot -> !slot.suspended)
                 .map(slot -> slot.worker)
-                .filter(node -> node != null && node.view().status() == NodeStatus.LEADER)
-                .filter(node -> node.view().membership().hasQuorum(this::isLive))
-                .max(Comparator.comparingLong(node -> node.view().term()));
+                .filter(node -> node != null && node.view().status() == NodeStatus.LEADER);
     }
 
     private Membership committedMembership() {

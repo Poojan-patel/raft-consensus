@@ -34,9 +34,9 @@ import java.util.function.BiConsumer;
 
 public final class Node implements AutoCloseable {
     private static final Logger log = LoggerFactory.getLogger(Node.class);
-    private static final long HEARTBEAT_NANOS = TimeUnit.MILLISECONDS.toNanos(75);
-    private static final long MIN_ELECTION_NANOS = TimeUnit.MILLISECONDS.toNanos(250);
-    private static final long MAX_ELECTION_NANOS = TimeUnit.MILLISECONDS.toNanos(500);
+    private static final long HEARTBEAT_NANOS = TimeUnit.MILLISECONDS.toNanos(500);
+    private static final long MIN_ELECTION_NANOS = 3 * HEARTBEAT_NANOS;
+    private static final long MAX_ELECTION_NANOS = 5 * HEARTBEAT_NANOS;
     private static final int MAILBOX_CAPACITY = 1024;
     private static final int MAX_APPEND_BATCH = 64;
 
